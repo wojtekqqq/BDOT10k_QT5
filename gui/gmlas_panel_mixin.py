@@ -25,6 +25,7 @@
 import processing
 import subprocess
 import shlex
+from gml_application_schema_toolbox.gui import InputError
 # 3rd party
 from osgeo import gdal
 from qgis.core import Qgis, QgsApplication, QgsProcessingFeedback
@@ -126,6 +127,31 @@ class GmlasPanelMixin:
 
         return cmd
 
+    def build_ogr2ogr_command_export(self, params: dict) -> list:
+        """
+        Buduje komendę ogr2ogr dla eksportu (DB -> GMLAS),
+        w formie listy argumentów (bez powłoki).
+        Oczekuje w params:
+          - OUTPUT: ścieżka do pliku
+          - PG_CONN: string połączenia w formie 'PG:...'
+          - LAYER: nazwa tabeli/warstwy (bez 'schema.')
+          - OPTIONS: string opcji (np. '-f "GMLAS" -t_srs EPSG:2180 -dsco CONFIG_FILE=...')
+        """
+        out_file = params["OUTPUT"]
+        pg_conn = params["PG_CONN"]
+        layer = params["LAYER"]
+
+        options_str = params.get("OPTIONS", "")
+        # rozbijamy na tokeny poprawnie (obsługa cudzysłowów)
+        opts = shlex.split(options_str) if options_str else []
+
+        # upewniamy się, że jest format GMLAS (gdyby ktoś zapomniał)
+        if "-f" not in opts:
+            opts = ["-f", "GMLAS"] + opts
+
+        cmd = ["ogr2ogr"] + opts + [out_file, pg_conn, layer]
+        return cmd
+
     def translate_processing(self, params):
         """Use GDAL processing to convert GMLAS to database and vice versa.
 
@@ -162,7 +188,42 @@ class GmlasPanelMixin:
             # res = processing.run("gdal:convertformat", params, feedback=feedback)
             #
             cmd = self.build_ogr2ogr_command(params)
-            self.log(message=f"Polecenie ogr2ogr = {cmd}", log_level=4)
+            self.log(message=f"ExpPolecenie ogr2ogr = {cmd}", log_level=4)
             res = subprocess.run(cmd, check=True, capture_output=True, text=True)
         self.log(message=str(res), log_level=4)
         self.log(message=feedback.textLog(), log_level=4)
+
+    def translate_processing_export(self, params: dict):
+        """
+        Eksport DB -> GMLAS.
+        - Dla QGIS < 3.24: zachowujemy dotychczasowy algorytm
+        - Dla QGIS >= 3.24: używamy subprocess + ogr2ogr (bez błędnego 'public.table')
+        """
+        feedback = QgsProcessingFeedback()
+
+        if Qgis.versionInt() < 32400:
+            self.log(message=f"gmlas:convertformat_gmlas with params = {params}", log_level=4)
+            res = processing.run("gmlas:convertformat_gmlas", params, feedback=feedback)
+            self.log(message=str(res), log_level=4)
+            self.log(message=feedback.textLog(), log_level=4)
+            return res
+
+        # QGIS >= 3.24 — subprocess
+        cmd = self.build_ogr2ogr_command_export(params)
+        self.log(message=f"ExpPolecenie ogr2ogr = {cmd}", log_level=4)
+
+        try:
+            proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
+        except subprocess.CalledProcessError as e:
+            # loguj stderr GDAL i rzuć InputError aby UI pokazał błąd
+            err = e.stderr or str(e)
+            self.log(message=f"ogr2ogr stderr:\n{err}", log_level=2)
+            raise InputError(f"Eksport nie powiódł się: {err}")
+
+        # logi ostrzeżeń / info
+        if proc.stderr and proc.stderr.strip():
+            self.log(message=f"ogr2ogr warnings:\n{proc.stderr}", log_level=4)
+        if proc.stdout and proc.stdout.strip():
+            self.log(message=f"ogr2ogr stdout:\n{proc.stdout}", log_level=4)
+
+        return {"OUTPUT": params.get("OUTPUT")}
